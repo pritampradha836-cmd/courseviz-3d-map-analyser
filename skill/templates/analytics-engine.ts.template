@@ -1,0 +1,567 @@
+// Template: Copy to src/utils/analytics.ts in the target project
+// Requires: src/types/golf.ts and src/utils/geo.ts (see SKILL.md Step 2)
+
+import {
+  AimCandidatePoint,
+  AtmosphericTelemetry,
+  EllipseContour,
+  GolfHole,
+  LatLngLiteral,
+  MonteCarloSummary,
+  MonteCarloTrial,
+  OptimalAimResult,
+  ScoreDistributionBin,
+  ShotLogEntry,
+  SkillProfile,
+  SkillProfileId,
+  WindCondition,
+  WindSensitivityPoint,
+} from '../types/golf';
+import {
+  calculateBearing,
+  calculateDistanceYards,
+  calculateEffectiveYardage,
+  computeDestinationPoint,
+  getElevationAtDistance,
+  isPositionInSandTrap,
+  isPositionOnGreen,
+  isPositionOutOfBounds,
+  recommendClub,
+} from './geo';
+
+export const SKILL_PROFILES: Record<SkillProfileId, SkillProfile> = {
+  tour_pro: {
+    id: 'tour_pro',
+    name: 'PGA Tour Pro',
+    handicapLabel: '+4 HCP',
+    carryStdPct: 3.1,
+    lateralStdDeg: 2.1,
+    windReadSigmaMph: 1.5,
+    summary: 'Tight elite wedge and iron distance control with high green-hit efficiency.',
+  },
+  scratch: {
+    id: 'scratch',
+    name: 'Scratch Golfer',
+    handicapLabel: '0 HCP',
+    carryStdPct: 4.5,
+    lateralStdDeg: 3.1,
+    windReadSigmaMph: 2.5,
+    summary: 'Consistent contact with moderate miss dispersion in gusty conditions.',
+  },
+  mid_handicap: {
+    id: 'mid_handicap',
+    name: 'Mid-Handicap',
+    handicapLabel: '10 HCP',
+    carryStdPct: 6.8,
+    lateralStdDeg: 4.4,
+    windReadSigmaMph: 3.5,
+    summary: 'Noticeable distance and directional spread; benefits strongly from safe aimpoints.',
+  },
+  recreational: {
+    id: 'recreational',
+    name: 'Recreational',
+    handicapLabel: '20 HCP',
+    carryStdPct: 9.4,
+    lateralStdDeg: 6.0,
+    windReadSigmaMph: 4.8,
+    summary: 'Wide dispersion cone where hazard avoidance dominates expected scoring.',
+  },
+};
+
+function createSeededRng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function sampleStandardNormal(rng: () => number): number {
+  const u1 = Math.max(1e-7, rng());
+  const u2 = rng();
+  return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+}
+
+export function computeAtmosphericPhysics(
+  tempF: number,
+  humidityPct: number,
+  pressureHpa: number,
+  altitudeFeet: number
+): { airDensityKgM3: number; densityAltitudeFt: number; carryDeltaPct: number } {
+  const tempC = ((tempF - 32) * 5) / 9;
+  const tempK = tempC + 273.15;
+
+  const altMeters = altitudeFeet * 0.3048;
+  const stationPressurePa =
+    pressureHpa * 100 * Math.pow(1 - (0.0065 * altMeters) / 288.15, 5.25588);
+
+  const satVaporPa = 610.78 * Math.exp((17.27 * tempC) / (tempC + 237.3));
+  const vaporPressurePa = (Math.max(0, Math.min(100, humidityPct)) / 100) * satVaporPa;
+  const dryAirPressurePa = Math.max(50000, stationPressurePa - vaporPressurePa);
+
+  const rho = dryAirPressurePa / (287.058 * tempK) + vaporPressurePa / (461.495 * tempK);
+  const rhoIsaSeaLevel = 1.225;
+
+  const densityRatio = Math.max(0.5, Math.min(1.3, rho / rhoIsaSeaLevel));
+  const densityAltitudeMeters = (1 - Math.pow(densityRatio, 1 / 4.25588)) * (288.15 / 0.0065);
+  const densityAltitudeFt = Math.round(densityAltitudeMeters * 3.28084);
+  const carryDeltaPct = Number(((-(rho - rhoIsaSeaLevel) / rhoIsaSeaLevel) * 21.5).toFixed(2));
+
+  return {
+    airDensityKgM3: Number(rho.toFixed(4)),
+    densityAltitudeFt,
+    carryDeltaPct,
+  };
+}
+
+export function estimateExpectedStrokesToHole(
+  distanceToPinYards: number,
+  lie: 'green' | 'fairway' | 'rough' | 'bunker' | 'penalty' | 'holed'
+): number {
+  if (lie === 'holed' || distanceToPinYards <= 0.4) return 0;
+
+  if (lie === 'green') {
+    const feet = Math.max(1, distanceToPinYards * 3);
+    if (feet <= 2) return 1.01;
+    if (feet <= 6) return Number((1.01 + (feet - 2) * 0.085).toFixed(3));
+    if (feet <= 20) return Number((1.35 + Math.log(feet / 6) * 0.44).toFixed(3));
+    return Number(Math.min(2.45, 1.88 + Math.log(feet / 20) * 0.31).toFixed(3));
+  }
+
+  const d = Math.max(1, distanceToPinYards);
+  let baseFairway: number;
+  if (d <= 20) baseFairway = 2.08 + (d / 20) * 0.24;
+  else if (d <= 100) baseFairway = 2.32 + ((d - 20) / 80) * 0.48;
+  else if (d <= 220) baseFairway = 2.8 + ((d - 100) / 120) * 0.42;
+  else baseFairway = 3.22 + ((d - 220) / 100) * 0.45;
+
+  if (lie === 'fairway') return Number(baseFairway.toFixed(3));
+  if (lie === 'rough') return Number((baseFairway + (d < 40 ? 0.22 : 0.27)).toFixed(3));
+  if (lie === 'bunker') return Number((baseFairway + (d < 35 ? 0.34 : 0.42)).toFixed(3));
+  return Number((baseFairway + 1.18).toFixed(3));
+}
+
+export function calculateShotStrokesGained(
+  startDistToPinYards: number,
+  startLie: 'tee' | 'fairway' | 'rough' | 'bunker' | 'green',
+  endDistToPinYards: number,
+  endLie: 'green' | 'fairway' | 'rough' | 'bunker' | 'out_of_bounds' | 'ocean' | 'holed',
+  penalty = false
+): number {
+  const startMapped = startLie === 'tee' ? 'fairway' : startLie;
+  const endMapped: 'green' | 'fairway' | 'rough' | 'bunker' | 'penalty' | 'holed' =
+    endLie === 'out_of_bounds' || endLie === 'ocean' ? 'penalty' : endLie;
+
+  const expectedStart = estimateExpectedStrokesToHole(startDistToPinYards, startMapped);
+  const expectedEnd = estimateExpectedStrokesToHole(endDistToPinYards, endMapped);
+  const strokesTaken = 1 + (penalty && endMapped !== 'penalty' ? 1 : 0);
+  return Number((expectedStart - (strokesTaken + expectedEnd)).toFixed(2));
+}
+
+function buildConfidenceEllipse(
+  origin: LatLngLiteral,
+  bearingDeg: number,
+  meanForwardYds: number,
+  meanRightYds: number,
+  covFF: number,
+  covRR: number,
+  covFR: number,
+  sigmaScale: number
+): EllipseContour {
+  const trace = covFF + covRR;
+  const det = Math.max(0.01, covFF * covRR - covFR * covFR);
+  const disc = Math.sqrt(Math.max(0, (trace * trace) / 4 - det));
+  const lambda1 = Math.max(0.25, trace / 2 + disc);
+  const lambda2 = Math.max(0.25, trace / 2 - disc);
+
+  const radiusFactor = sigmaScale === 1 ? 1.515 : 2.448;
+  const semiMajor = Math.sqrt(lambda1) * radiusFactor;
+  const semiMinor = Math.sqrt(lambda2) * radiusFactor;
+  const thetaRad =
+    Math.abs(covFR) < 1e-6
+      ? covFF >= covRR
+        ? 0
+        : Math.PI / 2
+      : Math.atan2(lambda1 - covFF, covFR);
+
+  const centerFwd = computeDestinationPoint(
+    origin,
+    Math.abs(meanForwardYds),
+    meanForwardYds >= 0 ? bearingDeg : (bearingDeg + 180) % 360
+  );
+  const centerPt = computeDestinationPoint(
+    centerFwd,
+    Math.abs(meanRightYds),
+    meanRightYds >= 0 ? (bearingDeg + 90) % 360 : (bearingDeg + 270) % 360
+  );
+
+  const cosT = Math.cos(thetaRad);
+  const sinT = Math.sin(thetaRad);
+  const points: LatLngLiteral[] = [];
+  const segments = 48;
+
+  for (let i = 0; i <= segments; i++) {
+    const phi = (i / segments) * 2 * Math.PI;
+    const u = semiMajor * Math.cos(phi);
+    const v = semiMinor * Math.sin(phi);
+    const dForward = u * cosT - v * sinT;
+    const dRight = u * sinT + v * cosT;
+
+    const p1 = computeDestinationPoint(
+      centerPt,
+      Math.abs(dForward),
+      dForward >= 0 ? bearingDeg : (bearingDeg + 180) % 360
+    );
+    const p2 = computeDestinationPoint(
+      p1,
+      Math.abs(dRight),
+      dRight >= 0 ? (bearingDeg + 90) % 360 : (bearingDeg + 270) % 360
+    );
+    points.push(p2);
+  }
+
+  return {
+    center: centerPt,
+    semiMajorYards: Number(semiMajor.toFixed(1)),
+    semiMinorYards: Number(semiMinor.toFixed(1)),
+    angleDeg: Math.round(((thetaRad * 180) / Math.PI + bearingDeg + 360) % 360),
+    points,
+  };
+}
+
+export function runMonteCarloSimulation(
+  hole: GolfHole,
+  startPos: LatLngLiteral,
+  aimPos: LatLngLiteral,
+  wind: WindCondition,
+  skillId: SkillProfileId,
+  sampleCount = 500,
+  atmospheric?: AtmosphericTelemetry | null,
+  seedOffset = 0
+): MonteCarloSummary {
+  const skill = SKILL_PROFILES[skillId] || SKILL_PROFILES.scratch;
+  const aimedDistYards = Math.max(15, calculateDistanceYards(startPos, aimPos));
+  const aimBearing = calculateBearing(startPos, aimPos);
+
+  const teeElev = getElevationAtDistance(hole, 0).elevationFeet;
+  const aimElev = getElevationAtDistance(hole, aimedDistYards).elevationFeet;
+  const elevDiffYards = (aimElev - teeElev) / 3;
+  const airDensityFactor = 1 + (atmospheric?.carryDeltaPct ?? 0) / 100;
+
+  const hashSeed =
+    Math.round(aimPos.lat * 1e5) * 31 +
+    Math.round(aimPos.lng * 1e5) * 17 +
+    Math.round(wind.speedMph * 13) +
+    Math.round(wind.directionDegrees * 7) +
+    sampleCount * 3 +
+    skillId.length * 101 +
+    seedOffset * 7919;
+  const rng = createSeededRng(Math.abs(hashSeed) + 1);
+
+  const startDistToPin = calculateDistanceYards(startPos, hole.pinPosition);
+  const baselineExpected = estimateExpectedStrokesToHole(startDistToPin, 'fairway');
+
+  const windAngleRad = ((aimBearing - wind.directionDegrees) * Math.PI) / 180;
+  const baseCrosswindMph = Math.sin(windAngleRad) * wind.speedMph;
+  const carrySigmaYards = Math.max(2.2, (aimedDistYards * skill.carryStdPct) / 100);
+  const lateralSigmaYards = Math.max(
+    1.8,
+    aimedDistYards * Math.tan((skill.lateralStdDeg * Math.PI) / 180)
+  );
+  const hangTimeFactor = elevDiffYards < -3 ? 1.14 : elevDiffYards > 3 ? 0.94 : 1.0;
+
+  const trials: MonteCarloTrial[] = [];
+  const forwards: number[] = [];
+  const rights: number[] = [];
+  const proximitiesFt: number[] = [];
+  const scoreCounts: Record<number, number> = {};
+
+  let sumForward = 0;
+  let sumRight = 0;
+  let sumExpectedScore = 0;
+  let sumStrokesGained = 0;
+  let greenCount = 0;
+  let bunkerCount = 0;
+  let penaltyCount = 0;
+  let fairwayRoughCount = 0;
+
+  for (let i = 0; i < sampleCount; i++) {
+    const zCarry = sampleStandardNormal(rng);
+    const zLat = sampleStandardNormal(rng);
+    const zGust = sampleStandardNormal(rng);
+    const zWindDir = sampleStandardNormal(rng);
+
+    const mishitBias = zCarry < -0.8 ? (skill.carryStdPct / 10) * 0.45 : 0;
+    const gustErrorMph = zGust * skill.windReadSigmaMph * (wind.speedMph > 3 ? 1 : 0.35);
+    const effectiveGustAngle = windAngleRad + (zWindDir * 12 * Math.PI) / 180;
+    const residualHeadwind = Math.cos(effectiveGustAngle) * gustErrorMph;
+    const residualCrosswind = Math.sin(effectiveGustAngle) * gustErrorMph;
+    const residualAirFactor = 1 + (airDensityFactor - 1) * 0.35;
+
+    const windCarryShift = -(residualHeadwind * 0.0085 * aimedDistYards * hangTimeFactor);
+    const heavyWindDrift =
+      wind.speedMph >= 18 ? baseCrosswindMph * 0.12 * (aimedDistYards / 100) * hangTimeFactor : 0;
+    const gustCrossDrift = residualCrosswind * 0.42 * (aimedDistYards / 100) * hangTimeFactor;
+
+    const forwardYards = Math.max(
+      8,
+      aimedDistYards * residualAirFactor + zCarry * carrySigmaYards + windCarryShift
+    );
+    const rightYards = (zLat + mishitBias) * lateralSigmaYards + gustCrossDrift + heavyWindDrift;
+
+    const ptForward = computeDestinationPoint(startPos, forwardYards, aimBearing);
+    const landingPos = computeDestinationPoint(
+      ptForward,
+      Math.abs(rightYards),
+      rightYards >= 0 ? (aimBearing + 90) % 360 : (aimBearing + 270) % 360
+    );
+
+    const distToPinYards = Number(calculateDistanceYards(landingPos, hole.pinPosition).toFixed(1));
+    proximitiesFt.push(distToPinYards * 3);
+
+    const obCheck = isPositionOutOfBounds(landingPos, hole);
+    let lie: MonteCarloTrial['lie'] = 'fairway';
+    if (obCheck.isOB) {
+      lie = 'penalty';
+      penaltyCount++;
+    } else if (isPositionOnGreen(landingPos, hole)) {
+      lie = 'green';
+      greenCount++;
+    } else if (isPositionInSandTrap(landingPos, hole).inBunker) {
+      lie = 'bunker';
+      bunkerCount++;
+    } else {
+      lie = distToPinYards <= 26 ? 'rough' : 'fairway';
+      fairwayRoughCount++;
+    }
+
+    const expectedScore = Number((1 + estimateExpectedStrokesToHole(distToPinYards, lie)).toFixed(2));
+    const strokesGained = Number((baselineExpected - expectedScore).toFixed(2));
+
+    sumExpectedScore += expectedScore;
+    sumStrokesGained += strokesGained;
+    sumForward += forwardYards;
+    sumRight += rightYards;
+    forwards.push(forwardYards);
+    rights.push(rightYards);
+
+    const floorS = Math.floor(expectedScore);
+    const discreteScore = Math.max(1, rng() < expectedScore - floorS ? floorS + 1 : floorS);
+    const cappedScore = Math.min(hole.par + 3, discreteScore);
+    scoreCounts[cappedScore] = (scoreCounts[cappedScore] || 0) + 1;
+
+    trials.push({
+      id: i + 1,
+      landingPos,
+      carryYards: Number(forwardYards.toFixed(1)),
+      lateralYards: Number(rightYards.toFixed(1)),
+      distanceToPinYards: distToPinYards,
+      lie,
+      expectedScore,
+      strokesGained,
+    });
+  }
+
+  const meanForward = sumForward / sampleCount;
+  const meanRight = sumRight / sampleCount;
+  let covFF = 0;
+  let covRR = 0;
+  let covFR = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const df = forwards[i] - meanForward;
+    const dr = rights[i] - meanRight;
+    covFF += df * df;
+    covRR += dr * dr;
+    covFR += df * dr;
+  }
+  const denom = Math.max(1, sampleCount - 1);
+  covFF /= denom;
+  covRR /= denom;
+  covFR /= denom;
+
+  const sortedProx = [...proximitiesFt].sort((a, b) => a - b);
+  const medianProximityFeet = Math.round(sortedProx[Math.floor(sortedProx.length / 2)] || 0);
+  const avgProximityFeet = Math.round(
+    proximitiesFt.reduce((acc, v) => acc + v, 0) / Math.max(1, proximitiesFt.length)
+  );
+
+  const scoreDistribution: ScoreDistributionBin[] = [];
+  const minBin = Math.max(1, hole.par - 1);
+  const maxBin = hole.par + 3;
+  for (let s = minBin; s <= maxBin; s++) {
+    let label = `${s}`;
+    if (s === 1) label = 'Ace';
+    else if (s === hole.par - 1) label = 'Birdie';
+    else if (s === hole.par) label = 'Par';
+    else if (s === hole.par + 1) label = 'Bogey';
+    else if (s === hole.par + 2) label = 'Double';
+    else label = `${s}+`;
+
+    const count =
+      s === maxBin
+        ? Object.entries(scoreCounts)
+            .filter(([k]) => Number(k) >= maxBin)
+            .reduce((acc, [, v]) => acc + v, 0)
+        : scoreCounts[s] || 0;
+
+    scoreDistribution.push({
+      label,
+      score: s,
+      probabilityPct: Number(((count / sampleCount) * 100).toFixed(1)),
+    });
+  }
+
+  return {
+    sampleCount,
+    skillProfile: skill,
+    expectedScore: Number((sumExpectedScore / sampleCount).toFixed(2)),
+    strokesGained: Number((sumStrokesGained / sampleCount).toFixed(2)),
+    girProbabilityPct: Number(((greenCount / sampleCount) * 100).toFixed(1)),
+    bunkerProbabilityPct: Number(((bunkerCount / sampleCount) * 100).toFixed(1)),
+    penaltyProbabilityPct: Number(((penaltyCount / sampleCount) * 100).toFixed(1)),
+    fairwayRoughProbabilityPct: Number(((fairwayRoughCount / sampleCount) * 100).toFixed(1)),
+    avgProximityFeet,
+    medianProximityFeet,
+    meanCarryYards: Number(meanForward.toFixed(1)),
+    carryStdYards: Number(Math.sqrt(covFF).toFixed(1)),
+    lateralStdYards: Number(Math.sqrt(covRR).toFixed(1)),
+    scoreDistribution,
+    ellipse1Sigma: buildConfidenceEllipse(startPos, aimBearing, meanForward, meanRight, covFF, covRR, covFR, 1),
+    ellipse2Sigma: buildConfidenceEllipse(startPos, aimBearing, meanForward, meanRight, covFF, covRR, covFR, 2),
+    trials,
+  };
+}
+
+export function optimizeAimpoint(
+  hole: GolfHole,
+  startPos: LatLngLiteral,
+  currentTarget: LatLngLiteral,
+  wind: WindCondition,
+  skillId: SkillProfileId,
+  atmospheric?: AtmosphericTelemetry | null
+): OptimalAimResult {
+  const holeBearing = calculateBearing(startPos, hole.pinPosition);
+  const currentEval = runMonteCarloSimulation(hole, startPos, currentTarget, wind, skillId, 180, atmospheric, 7);
+  const distToPin = calculateDistanceYards(startPos, hole.pinPosition);
+  const gridCenter = distToPin > 280 ? currentTarget : hole.pinPosition;
+  const offsets = [-15, -10, -5, 0, 5, 10, 15];
+
+  const candidates: AimCandidatePoint[] = [];
+  let bestCandidate: AimCandidatePoint | null = null;
+
+  for (const df of offsets) {
+    for (const dr of offsets) {
+      const step1 = computeDestinationPoint(
+        gridCenter,
+        Math.abs(df),
+        df >= 0 ? holeBearing : (holeBearing + 180) % 360
+      );
+      const candPos = computeDestinationPoint(
+        step1,
+        Math.abs(dr),
+        dr >= 0 ? (holeBearing + 90) % 360 : (holeBearing + 270) % 360
+      );
+
+      const sim = runMonteCarloSimulation(hole, startPos, candPos, wind, skillId, 75, atmospheric, 13);
+      const pt: AimCandidatePoint = {
+        position: candPos,
+        expectedScore: sim.expectedScore,
+        girProbabilityPct: sim.girProbabilityPct,
+        penaltyProbabilityPct: sim.penaltyProbabilityPct,
+        offsetForwardYards: df,
+        offsetRightYards: dr,
+      };
+      candidates.push(pt);
+      if (!bestCandidate || pt.expectedScore < bestCandidate.expectedScore) {
+        bestCandidate = pt;
+      }
+    }
+  }
+
+  const optimal = bestCandidate || {
+    position: gridCenter,
+    expectedScore: currentEval.expectedScore,
+    girProbabilityPct: currentEval.girProbabilityPct,
+    penaltyProbabilityPct: currentEval.penaltyProbabilityPct,
+    offsetForwardYards: 0,
+    offsetRightYards: 0,
+  };
+
+  const refined = runMonteCarloSimulation(hole, startPos, optimal.position, wind, skillId, 200, atmospheric, 29);
+  const shiftYards = Number(calculateDistanceYards(currentTarget, optimal.position).toFixed(1));
+  const strokesSaved = Number(Math.max(0, currentEval.expectedScore - refined.expectedScore).toFixed(2));
+
+  const dirParts: string[] = [];
+  if (optimal.offsetForwardYards > 0) dirParts.push(`${optimal.offsetForwardYards}y long`);
+  else if (optimal.offsetForwardYards < 0) dirParts.push(`${Math.abs(optimal.offsetForwardYards)}y short`);
+  if (optimal.offsetRightYards > 0) dirParts.push(`${optimal.offsetRightYards}y right`);
+  else if (optimal.offsetRightYards < 0) dirParts.push(`${Math.abs(optimal.offsetRightYards)}y left`);
+
+  return {
+    optimalPosition: optimal.position,
+    currentExpectedScore: currentEval.expectedScore,
+    optimalExpectedScore: refined.expectedScore,
+    strokesSaved,
+    optimalGirProbabilityPct: refined.girProbabilityPct,
+    optimalPenaltyProbabilityPct: refined.penaltyProbabilityPct,
+    shiftYards,
+    shiftDirectionLabel: dirParts.length > 0 ? dirParts.join(', ') : 'Center of target',
+    candidates,
+  };
+}
+
+export function computeWindSensitivityCurve(
+  hole: GolfHole,
+  startPos: LatLngLiteral,
+  targetPos: LatLngLiteral,
+  windDirDeg: number,
+  atmospheric?: AtmosphericTelemetry | null
+): WindSensitivityPoint[] {
+  const distYards = calculateDistanceYards(startPos, targetPos);
+  const aimBearing = calculateBearing(startPos, targetPos);
+  const teeElev = getElevationAtDistance(hole, 0).elevationFeet;
+  const targetElev = getElevationAtDistance(hole, distYards).elevationFeet;
+  const elevChangeYards = (targetElev - teeElev) / 3;
+  const airFactor = 1 - (atmospheric?.carryDeltaPct ?? 0) / 100;
+
+  return [0, 5, 10, 15, 20, 25, 30, 35].map((windMph) => {
+    const relAngle = (aimBearing - windDirDeg + 360) % 360;
+    const effRaw = calculateEffectiveYardage(distYards, elevChangeYards, windMph, relAngle);
+    const effectiveYards = Math.round(effRaw * airFactor);
+    const crossMph = Math.sin((relAngle * Math.PI) / 180) * windMph;
+    const lateralDriftYards = Number((crossMph * 0.45 * (distYards / 100)).toFixed(1));
+    const club = recommendClub(effectiveYards);
+    return { windMph, effectiveYards, lateralDriftYards, recommendedClub: club.name };
+  });
+}
+
+function triggerCsvDownload(filename: string, csvContent: string): void {
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export function downloadMonteCarloCsv(summary: MonteCarloSummary, hole: GolfHole): void {
+  const headers = ['trial_id', 'lat', 'lng', 'carry_yards', 'lateral_yards', 'dist_to_pin_yards', 'lie', 'expected_score', 'strokes_gained'];
+  const rows = summary.trials.map((t) =>
+    [t.id, t.landingPos.lat.toFixed(6), t.landingPos.lng.toFixed(6), t.carryYards, t.lateralYards, t.distanceToPinYards, t.lie, t.expectedScore, t.strokesGained].join(',')
+  );
+  triggerCsvDownload(`${hole.id}-monte-carlo-${summary.sampleCount}.csv`, [headers.join(','), ...rows].join('\n'));
+}
+
+export function downloadShotLogCsv(entries: ShotLogEntry[]): void {
+  const headers = ['timestamp', 'course', 'hole', 'shot_number', 'aimed_yards', 'actual_carry_yards', 'lateral_yards', 'dist_to_pin_ft', 'lie', 'strokes_gained', 'wind_mph'];
+  const rows = entries.map((e) =>
+    [e.timestamp, `"${e.courseName.replace(/"/g, '""')}"`, e.holeNumber, e.shotNumber, e.aimedDistanceYards, e.actualCarryYards, e.lateralDispersionYards, e.distanceToPinFeet, e.lie, e.strokesGained, e.windSpeedMph].join(',')
+  );
+  triggerCsvDownload('courseviz-shot-telemetry.csv', [headers.join(','), ...rows].join('\n'));
+}

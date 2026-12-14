@@ -1,0 +1,137 @@
+// Template: Copy to src/components/DispersionMapOverlay.tsx in the target project
+// Mount inside <Map> from @vis.gl/react-google-maps
+
+import React, { useEffect, useRef } from 'react';
+import { useMap, useMapsLibrary } from '@vis.gl/react-google-maps';
+import { LatLngLiteral, MonteCarloSummary, OptimalAimResult } from '../types/golf';
+
+interface DispersionMapOverlayProps {
+  visible: boolean;
+  simulation: MonteCarloSummary | null;
+  optimalAim: OptimalAimResult | null;
+  showOptimalMarker: boolean;
+  currentTarget: LatLngLiteral;
+}
+
+const LIE_COLORS: Record<string, string> = {
+  green: '#16A34A',
+  bunker: '#D97706',
+  penalty: '#DC2626',
+  fairway: '#84CC16',
+  rough: '#94A3B8',
+};
+
+export const DispersionMapOverlay: React.FC<DispersionMapOverlayProps> = ({
+  visible,
+  simulation,
+  optimalAim,
+  showOptimalMarker,
+  currentTarget,
+}) => {
+  const map = useMap();
+  const mapsLib = useMapsLibrary('maps');
+
+  const ellipse1Ref = useRef<google.maps.Polygon | null>(null);
+  const ellipse2Ref = useRef<google.maps.Polygon | null>(null);
+  const scatterDotsRef = useRef<google.maps.Circle[]>([]);
+  const optimalRingRef = useRef<google.maps.Circle | null>(null);
+  const optimalVectorRef = useRef<google.maps.Polyline | null>(null);
+
+  useEffect(() => {
+    const clearAll = () => {
+      ellipse1Ref.current?.setMap(null);
+      ellipse1Ref.current = null;
+      ellipse2Ref.current?.setMap(null);
+      ellipse2Ref.current = null;
+      scatterDotsRef.current.forEach((dot) => dot.setMap(null));
+      scatterDotsRef.current = [];
+      optimalRingRef.current?.setMap(null);
+      optimalRingRef.current = null;
+      optimalVectorRef.current?.setMap(null);
+      optimalVectorRef.current = null;
+    };
+
+    clearAll();
+    if (!map || !mapsLib || !visible || !simulation) {
+      return clearAll;
+    }
+
+    // 2-sigma (95% confidence) outer contour
+    ellipse2Ref.current = new mapsLib.Polygon({
+      paths: simulation.ellipse2Sigma.points,
+      strokeColor: '#38BDF8',
+      strokeOpacity: 0.85,
+      strokeWeight: 1.5,
+      fillColor: '#38BDF8',
+      fillOpacity: 0.08,
+      clickable: false,
+      zIndex: 12,
+      map,
+    });
+
+    // 1-sigma (68% confidence) inner contour
+    ellipse1Ref.current = new mapsLib.Polygon({
+      paths: simulation.ellipse1Sigma.points,
+      strokeColor: '#10B981',
+      strokeOpacity: 0.95,
+      strokeWeight: 2,
+      fillColor: '#10B981',
+      fillOpacity: 0.16,
+      clickable: false,
+      zIndex: 13,
+      map,
+    });
+
+    // Sampled Monte Carlo landing cloud (capped at 90 dots for smooth frame rates)
+    const stride = Math.max(1, Math.floor(simulation.trials.length / 90));
+    const dots: google.maps.Circle[] = [];
+    for (let i = 0; i < simulation.trials.length; i += stride) {
+      const trial = simulation.trials[i];
+      dots.push(
+        new mapsLib.Circle({
+          center: trial.landingPos,
+          radius: 0.75,
+          strokeColor: '#0F172A',
+          strokeOpacity: 0.65,
+          strokeWeight: 0.75,
+          fillColor: LIE_COLORS[trial.lie] || '#94A3B8',
+          fillOpacity: 0.88,
+          clickable: false,
+          zIndex: 14,
+          map,
+        })
+      );
+    }
+    scatterDotsRef.current = dots;
+
+    // Optimal EV aimpoint ring and shift vector
+    if (showOptimalMarker && optimalAim && optimalAim.shiftYards >= 2) {
+      optimalRingRef.current = new mapsLib.Circle({
+        center: optimalAim.optimalPosition,
+        radius: 2.2,
+        strokeColor: '#F59E0B',
+        strokeOpacity: 0.95,
+        strokeWeight: 2.5,
+        fillColor: '#F59E0B',
+        fillOpacity: 0.25,
+        clickable: false,
+        zIndex: 16,
+        map,
+      });
+
+      optimalVectorRef.current = new mapsLib.Polyline({
+        path: [currentTarget, optimalAim.optimalPosition],
+        strokeColor: '#F59E0B',
+        strokeOpacity: 0.85,
+        strokeWeight: 2,
+        clickable: false,
+        zIndex: 15,
+        map,
+      });
+    }
+
+    return clearAll;
+  }, [map, mapsLib, visible, simulation, optimalAim, showOptimalMarker, currentTarget]);
+
+  return null;
+};
